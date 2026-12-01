@@ -131,7 +131,7 @@ function gmdChartAnimals(){return fa().filter(a=>$(a.sexo==='Macho'?'gmdMale':a.
   const days=day-start;
   return days+(days===1?' día':' días')+(chipDay===null?' desde el ingreso':' con chip');
 }
-function render(){const alertDay=movementDay(forecastToday());void drawWeighingLog();setTimeout(applyOfflinePhotos,0);let a=fa(),s=a.map(st),g=s.filter(x=>x.g>0).map(x=>x.g),t=s.reduce((z,x)=>z+x.p,0);renderWeightChart();renderStageChart();$('hf').textContent=$('farm').value;$('n').textContent=a.length;$('kg').textContent=Math.round(t).toLocaleString('es-CO');$('avg').textContent=a.length?(t/a.length).toFixed(1):0;$('gmd').textContent=g.length?Math.round(g.reduce((x,y)=>x+y)/g.length*1000):'—';animals();records();fill();recent();renderGmdChart();gujarHomeAlerts();setTimeout(applyOfflinePhotos,0)}
+function render(){void drawWeighingLog();setTimeout(applyOfflinePhotos,0);let a=fa(),s=a.map(st),g=s.filter(x=>x.g>0).map(x=>x.g),t=s.reduce((z,x)=>z+x.p,0);renderWeightChart();renderStageChart();$('hf').textContent=$('farm').value;$('n').textContent=a.length;$('kg').textContent=Math.round(t).toLocaleString('es-CO');$('avg').textContent=a.length?(t/a.length).toFixed(1):0;$('gmd').textContent=g.length?Math.round(g.reduce((x,y)=>x+y)/g.length*1000):'—';animals();records();fill();recent();renderGmdChart();gujarHomeAlerts();setTimeout(applyOfflinePhotos,0)}
 const gujarScreens = new Map();
 const gujarHistoryKey = String(Date.now());
 const gujarDetailKeys = ['gujar_animal_id', 'gujar_list_html', 'gujar_from_list', 'gujar_prev_view'];
