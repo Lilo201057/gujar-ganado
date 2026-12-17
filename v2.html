@@ -126,80 +126,53 @@ function st(a){let w=ws(a),baseP=+a.peso_entrada,baseF=a.fecha_ingreso;if(!w.len
 function sexAvg(sexo){let g=A.filter(x=>x.estado==='Activo'&&x.sexo===sexo).map(st).map(x=>x.g).filter(x=>x>0);return g.length?g.reduce((a,b)=>a+b,0)/g.length:null}
 function bandOf(p){return p<=100?0:p<=200?1:p<=300?2:p<=400?3:4}
 function bandLabel(i){return ['0–100','101–200','201–300','301–400','>400'][i]}
-const forecastRecentDays=90;
-let forecastSampleCache;
-function forecastSamples(){
-  if(forecastSampleCache)return forecastSampleCache;
-  const today=movementDay(forecastToday()), weights=new Map(), samples=new Map();
-  for(const point of P){
-    const day=movementDay(point.fecha),weight=Number(point.peso_kg);
-    if(day===null||day>today||!Number.isFinite(weight)||weight<=0)continue;
-    const key=String(point.animal_id);
-    if(!weights.has(key))weights.set(key,new Map());
-    const dates=weights.get(key),previous=dates.get(day);
-    if(!previous||Number(point.id)>previous.id)dates.set(day,{day,weight,id:Number(point.id)});
+let weightGmdCache;
+function weightGmdPoints(farm,sex){
+  if(!weightGmdCache){
+    weightGmdCache=new Map();
+    queueMicrotask(()=>{weightGmdCache=undefined});
   }
+  const key=JSON.stringify([farm,sex]);
+  if(weightGmdCache.has(key))return weightGmdCache.get(key);
+  const totals=Array.from({length:5},()=>({count:0,sum:0}));
   for(const animal of A){
-    if(animal.estado!=='Activo')continue;
-    const key=String(animal.id),dates=weights.get(key)||new Map();
-    const entry=movementDay(animal.fecha_ingreso),weight=Number(animal.peso_entrada);
-    if(entry!==null&&entry<=today&&weight>0&&Number.isFinite(weight)&&!dates.has(entry))dates.set(entry,{day:entry,weight});
-    const ordered=[...dates.values()].filter(point=>entry===null||point.day>=entry).sort((a,b)=>a.day-b.day);
-    const recent={kg:0,days:0},byBand=Array.from({length:5},()=>({kg:0,days:0})), historical=Array.from({length:5},()=>({kg:0,days:0}));
-    for(let index=1;index<ordered.length;index++){
-      const from=ordered[index-1],to=ordered[index],days=to.day-from.day,kg=to.weight-from.weight;
-      const inWindow=from.day>=today-forecastRecentDays;
-      if(inWindow){recent.kg+=kg;recent.days+=days}
-      const band=bandOf((from.weight+to.weight)/2);
-      const limits=[0,100,200,300,400,Infinity];
-      if(Math.min(from.weight,to.weight)<limits[band]||Math.max(from.weight,to.weight)>limits[band+1])continue;
-      historical[band].kg+=kg;historical[band].days+=days;
-      if(inWindow){byBand[band].kg+=kg;byBand[band].days+=days}
-    }
-    samples.set(key,{animal,recent,byBand,historical});
+    if(animal.estado!=='Activo'||animal.finca!==farm||animal.sexo!==sex)continue;
+    const {p,g}=st(animal);
+    if(!Number.isFinite(p)||!Number.isFinite(g))continue;
+    const total=totals[bandOf(p)];
+    total.count++;
+    total.sum+=g;
   }
-  forecastSampleCache=samples;
-  queueMicrotask(()=>{forecastSampleCache=undefined});
-  return samples;
+  const points=totals.map(({count,sum})=>({count,gmd:count?Number((sum*1000/count).toFixed(1)):null}));
+  weightGmdCache.set(key,points);
+  return points;
 }
 function estGmd(animal,weight){
-  const band=bandOf(weight),peers=[...forecastSamples().values()].filter(sample=>
-    String(sample.animal.id)!==String(animal.id)&&sample.animal.finca===animal.finca&&sample.animal.sexo===animal.sexo);
-  const average=(field,index)=>{
-    const rates=peers.map(sample=>sample[field][index]).filter(total=>total.days>0);
-    return {n:rates.length,g:rates.length?rates.reduce((sum,total)=>sum+total.kg/total.days,0)/rates.length:null};
-  };
-  const recent=average('byBand',band);
-  if(recent.n>=3)return {...recent,source:'Promedio reciente del tramo'};
-  const historical=average('historical',band);
-  if(historical.n)return {...historical,source:'Referencia provisional del tramo'};
-  if(animal.sexo==='Hembra'&&weight>400)return {g:0.240,n:0,source:'Referencia provisional de 240 g/día'};
-  const nearby=[0,1,2,3,4].filter(index=>index!==band).sort((a,b)=>Math.abs(a-band)-Math.abs(b-band));
-  for(const index of nearby){
-    const reference=average('historical',index);
-    if(reference.n&&reference.g>0)return {...reference,source:'Referencia provisional del tramo '+bandLabel(index)+' kg'};
-  }
-  return {g:null,n:0,source:'Sin datos comparables'};
+  const band=bandOf(weight),point=weightGmdPoints(animal.finca,animal.sexo)[band];
+  return {g:point.gmd===null?null:point.gmd/1000,n:point.count,source:'GMD promedio por rango '+bandLabel(band)+' kg'};
 }
-function pr(a){
-  const s=st(a),m=a.sexo==='Hembra'?430:500;
-  const recent=forecastSamples().get(String(a.id))?.recent;
-  const own=recent?.days>0?recent.kg/recent.days:null;
-  if(s.p>=m)return {...s,g:own??s.g,m,d:0,f:'Meta alcanzada',source:'Meta alcanzada',segments:[]};
+function pr(a,s=st(a)){
+  const m=a.sexo==='Hembra'?430:a.sexo==='Macho'?500:null;
+  if(m===null)return {...s,m,d:null,f:null,source:'Sexo sin registrar',segments:[]};
+  if(s.p>=m)return {...s,m,d:0,f:'Meta alcanzada',source:'Meta alcanzada',segments:[]};
   if(!(s.p>0))return {...s,m,d:null,f:null,source:'Sin peso disponible',segments:[]};
   let p=s.p,total=0;
   const segments=[];
   while(p<m){
-    const to=forecastNextWeight(p,m),weight=p+0.000001,real=segments.length===0&&own!==null;
-    const rate=real?{g:own,source:'GMD real reciente ponderada'}:estGmd(a,weight);
-    if(!(rate.g>0&&Number.isFinite(rate.g)))return {...s,g:segments[0]?.g??rate.g,m,d:null,f:null,source:rate.g!==null?'GMD no positiva en el tramo '+bandLabel(bandOf(weight))+' kg':'Sin GMD suficiente',segments};
+    const to=forecastNextWeight(p,m),weight=p+0.000001,rate=estGmd(a,weight);
+    if(!(rate.g>0)){
+      const band=bandLabel(bandOf(weight));
+      const source=rate.n?'GMD promedio no positiva en '+band+' kg':'Sin GMD promedio en '+band+' kg';
+      return {...s,g:segments[0]?.g??rate.g,m,d:null,f:null,source,segments};
+    }
     total+=(to-p)/rate.g;
-    segments.push({r:bandLabel(bandOf(weight)),g:rate.g,real,source:rate.source});
+    segments.push({r:bandLabel(bandOf(weight)),g:rate.g,source:rate.source,n:rate.n});
     p=to;
   }
   const d=Math.ceil(total),base=movementDay(s.lf||a.fecha_ingreso);
-  const source=[...new Set(segments.map(segment=>segment.source))].join(' + ');
-  return {...s,g:segments[0].g,m,d,f:base===null?null:new Date((base+d)*864e5).toISOString().slice(0,10),source,segments};
+  const day=base===null?null:base+d;
+  const f=day===null||day>movementDay('9999-12-31')?null:new Date(day*D).toISOString().slice(0,10);
+  return {...s,g:segments[0].g,m,d,f,source:'GMD promedio por rango de peso',segments};
 }
 function saveOfflineSnapshot(){try{localStorage.setItem('gujar_offline_snapshot',JSON.stringify({v:1,saved_at:new Date().toISOString(),A,P,E,C,G}))}catch(e){console.warn('No se pudo guardar copia local',e)}}function loadOfflineSnapshot(){try{let x=JSON.parse(localStorage.getItem('gujar_offline_snapshot')||'null');if(!x||!Array.isArray(x.A))return false;A=x.A||[];P=x.P||[];E=x.E||[];C=x.C||[];G=x.G||[];let d=x.saved_at?new Date(x.saved_at).toLocaleString('es-CO',{day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit'}):'sin fecha';$('cloud').innerHTML='<b>● Sin conexión · copia local</b> · '+A.filter(x=>x.estado==='Activo').length+' activos · actualizada '+d;let sf=sessionStorage.getItem('gujar_farm');if(sf&&Array.from($('farm').options).some(option=>option.value===sf))$('farm').value=sf;render();return true}catch(e){return false}}const PHOTO_DB='gujar-offline-media',PHOTO_STORE='photos';function photoDB(){return new Promise((res,rej)=>{let q=indexedDB.open(PHOTO_DB,1);q.onupgradeneeded=()=>{let d=q.result;if(!d.objectStoreNames.contains(PHOTO_STORE))d.createObjectStore(PHOTO_STORE,{keyPath:'url'})};q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)})}async function photoGet(url){let d=await photoDB();return new Promise((res,rej)=>{let q=d.transaction(PHOTO_STORE,'readonly').objectStore(PHOTO_STORE).get(url);q.onsuccess=()=>res(q.result?.blob||null);q.onerror=()=>rej(q.error)})}async function photoPut(url,blob){let d=await photoDB();return new Promise((res,rej)=>{let q=d.transaction(PHOTO_STORE,'readwrite').objectStore(PHOTO_STORE).put({url,blob,saved_at:new Date().toISOString()});q.onsuccess=()=>res(true);q.onerror=()=>rej(q.error)})}let photoObjectURLs=[];async function applyOfflinePhotos(root=document){if(!('indexedDB'in window))return;for(let im of root.querySelectorAll('img[data-photo-url]')){let src=im.dataset.photoUrl;if(!src)continue;try{let b=await photoGet(src);if(b){let u=URL.createObjectURL(b);photoObjectURLs.push(u);im.src=u}else if(navigator.onLine)im.src=src}catch{if(navigator.onLine)im.src=src}}}function photoImg(url,cls,alt,click=''){if(!url)return'';return '<img class="'+cls+'" data-photo-url="'+htmlEsc(url)+'" alt="'+htmlEsc(alt||'Foto')+'" '+(click?'onclick="'+click+'"':'')+'>'}async function cacheAnimalPhotos(){let urls=[...new Set(A.map(a=>a.foto_url).filter(Boolean))],ok=0,fail=0;if(!urls.length||!('indexedDB'in window))return{total:urls.length,ok:0,fail:urls.length};for(let u of urls){try{let hit=await photoGet(u);if(hit){ok++;continue}let r=await fetch(u,{cache:'no-store'});if(r.ok){await photoPut(u,await r.blob());ok++}else fail++}catch{fail++}}localStorage.setItem('gujar_photo_cache_status',JSON.stringify({total:urls.length,ok,fail,at:new Date().toISOString()}));return{total:urls.length,ok,fail}}async function load(){try{[A,P,E,C,G]=await Promise.all([api('gujar_animales?select=*&order=id'),api('gujar_pesajes?select=*&order=fecha.asc'),api('gujar_eventos?select=*&order=fecha.desc'),api('gujar_compras?select=*&order=fecha.desc'),api('gujar_grupos?select=*&order=fecha.desc,id.desc')]);saveOfflineSnapshot();$('cloud').innerHTML='<b>● Nube conectada</b> · preparando fotos offline…';let pc=await cacheAnimalPhotos();$('cloud').innerHTML='<b>● Nube conectada</b> · '+A.filter(x=>x.estado==='Activo').length+' activos · '+P.length+' pesajes'+(pc.total?' · Fotos offline '+pc.ok+'/'+pc.total+(pc.fail?' ⚠':' ✓'):'');let sf=sessionStorage.getItem('gujar_farm');if(sf&&Array.from($('farm').options).some(option=>option.value===sf))$('farm').value=sf;render()}catch(e){if(!loadOfflineSnapshot())$('cloud').textContent='⚠ Sin conexión y todavía no hay copia local. Conéctese una vez para descargar los datos.'}}
 function farmChanged(){sessionStorage.setItem('gujar_farm',$('farm').value);render();let v=sessionStorage.getItem('gujar_view')||'home';if(v==='jornada')Jornada.refresh(true);else if(v==='animals')animals();else if(v==='records')records();else if(v==='sales')sales();else if(v==='weigh')fill()}
@@ -399,7 +372,7 @@ function chartAnimals(group){
 function estimatedWeightToday(a,today){
   const forecast=pr(a),start=movementDay(forecast.lf||a.fecha_ingreso);
   if(!Number.isFinite(forecast.p)||forecast.p<=0||start===null||today===null||start>today)return null;
-  if(start===today||forecast.p>=forecast.m)return forecast.p;
+  if(start===today||(forecast.m!==null&&forecast.p>=forecast.m))return forecast.p;
   if(!forecast.segments?.length)return null;
   let weight=forecast.p,remaining=today-start;
   for(const {g} of forecast.segments){
@@ -421,14 +394,14 @@ function weightGroups(estimated,today){
   }
   return {groups,unavailable};
 }
-function renderWeightGmd(groups){
+function renderWeightGmd(groupCount){
+  const sex=document.querySelector('input[name="weightSex"]:checked').value;
   const series=[
     {sex:'Macho',label:'Machos',key:'male',color:'#1749a7'},
     {sex:'Hembra',label:'Hembras',key:'female',color:'#9e205a'}
-  ].map(item=>({...item,points:groups.map(group=>{
-    const gains=group.filter(animal=>animal.sexo===item.sex).map(animal=>st(animal).g).filter(Number.isFinite);
-    return {count:gains.length,gmd:gains.length?gains.reduce((sum,gain)=>sum+gain,0)*1000/gains.length:null};
-  })})).filter(item=>item.points.some(point=>point.count));
+  ].filter(item=>!sex||item.sex===sex)
+    .map(item=>({...item,points:weightGmdPoints($('farm').value,item.sex)}))
+    .filter(item=>item.points.some(point=>point.count));
   $('weightGmdDetails').hidden=!series.length;
   $('weightGmdLegend').innerHTML=series.length
     ? '<span>GMD real (g/día, eje derecho)</span>'+series.map(item=>'<b class="'+item.key+'">━ '+item.label+'</b>').join('')
@@ -441,7 +414,7 @@ function renderWeightGmd(groups){
   const upper=Math.max(100,Math.ceil(Math.max(...gains)/100)*100);
   const lower=Math.min(0,Math.floor(Math.min(...gains)/100)*100);
   const y=gain=>10+82*(upper-gain)/(upper-lower);
-  const x=index=>(index+.5)*100/groups.length;
+  const x=index=>(index+.5)*100/groupCount;
   const shapes=series.map(item=>item.points.map((point,index)=>{
     if(!point.count)return '';
     const previous=item.points[index-1];
@@ -458,8 +431,8 @@ function renderWeightChart(){
   const {groups,unavailable}=weightGroups(estimated,movementDay(forecastToday()));
   const max=Math.max(1,...groups.map(g=>g.length));
   $('weightChart').innerHTML=groups.map((g,i)=>chartBar(g.length,max,weightLabels[i],weightLabels[i],'showWeightRange('+i+')')).join('');
-  renderWeightGmd(groups);
-  $('weightChartNote').textContent=estimated?'Estimación hasta la meta de venta.'+(unavailable?' Sin estimación: '+unavailable+'.':''):'';
+  renderWeightGmd(groups.length);
+  $('weightChartNote').textContent=estimated?'Barras según peso estimado. GMD por rango del último pesaje.'+(unavailable?' Sin estimación: '+unavailable+'.':''):'';
 }
 const stageRanges=[
   ['Menor a 3 meses','0–110 kg',110],
@@ -661,28 +634,21 @@ function gujarEnableAlertAudio(){
 }
 document.addEventListener('click',gujarEnableAlertAudio,true);
 document.addEventListener('keydown',gujarEnableAlertAudio,true);
-function gujarSaleDaysRemaining(p){return p.p>=p.m?0:forecastDaysFromToday(p)}
-function gujarWeightSaleDays(sexo,peso,g,fecha){
-  const m=sexo==='Hembra'?430:500;
-  if(peso>=m)return 0;
-  const base=movementDay(fecha);
-  if(base===null||!(g>0))return null;
-  return base+Math.ceil((m-peso)/g)-movementDay(forecastToday());
+function gujarSaleDaysRemaining(p){return p.m!==null&&p.p>=p.m?0:forecastDaysFromToday(p)}
+function gujarWeightSaleDays(animal,peso,fecha){
+  return gujarSaleDaysRemaining(pr(animal,{p:peso,lf:fecha}));
 }
 function gujarAnimalAlerts(a,override=null){if(!a)return[];let s=st(a),p=pr(a),g=override?.g??s.g,avg=sexAvg(a.sexo),days=override?override.days:gujarSaleDaysRemaining(p),alerts=[];if(g!=null&&Number.isFinite(g)&&avg>0&&g<avg*.85)alerts.push({kind:'low',text:'⚠ GMD bajo: '+Math.round(g*1000)+' g/día · inferior al 85% del promedio de '+a.sexo.toLowerCase()+'s ('+Math.round(avg*1000)+' g/día)'});if(days!=null&&Number.isFinite(days)&&days>=0&&days<=60)alerts.push({kind:'sale',text:'🔔 Venta teórica próxima: '+days+' días restantes · meta '+p.m+' kg'});return alerts}function gujarPlayAlerts(a,alerts){if(!a||!alerts.length)return;for(let x of alerts){let key=a.id+':'+x.kind,now=Date.now();if(now-(gujarAlertLast[key]||0)<4000)continue;gujarAlertLast[key]=now;gujarAlertTone(x.kind)}}function gujarAlertHTML(alerts){return alerts.map(x=>'<div class="status" style="margin:7px 0;background:'+(x.kind==='low'?'#fff0e9':'#fff8d9')+'"><b>'+htmlEsc(x.text)+'</b></div>').join('')}function pick(id){let a=A.find(x=>x.id===id);go('weigh');$('wq').value=a?.rfid||a?.numero_visual||'';$('wa').value=id;winfo()}function winfo(){let a=A.find(x=>String(x.id)===String($('wa').value));if(!a)return;let p=pr(a),alerts=gujarAnimalAlerts(a);$('wi').innerHTML='<b>'+animalName(a)+' · '+a.sexo+'</b><p>Chip '+(a.rfid||'—')+'</p><p>Último peso <b>'+one(p.p)+' kg</b> · GMD '+(p.g?one(p.g*1000)+' g/día':'—')+' ('+p.source+') · Meta '+p.m+' kg</p>'+gujarAlertHTML(alerts);gujarPlayAlerts(a,alerts)}
-function gujarWeightTargetDay(peso, gmd, fecha, meta) {
-  const base = movementDay(fecha);
-  if (base === null || !Number.isFinite(peso) || peso <= 0) return null;
-  if (peso >= meta) return base;
-  if (!Number.isFinite(gmd) || gmd <= 0) return null;
-  const day = base + Math.ceil((meta - peso) / gmd);
-  return day <= movementDay("9999-12-31") ? day : null;
+function gujarWeightTargetDay(animal,peso,fecha) {
+  const projection=pr(animal,{p:peso,lf:fecha});
+  return projection.d===0?movementDay(fecha):movementDay(projection.f);
 }
-function gujarWeightTargetComparison(animal, peso, gmd, fecha) {
+function gujarWeightTargetComparison(animal, peso, fecha) {
+  const meta = pr(animal).m;
+  if(meta===null)return '';
   const saved = st(animal);
-  const meta = animal.sexo === 'Hembra' ? 430 : 500;
-  const previous = gujarWeightTargetDay(saved.p, saved.g, saved.lf, meta);
-  const next = gujarWeightTargetDay(peso, gmd, fecha, meta);
+  const previous = gujarWeightTargetDay(animal, saved.p, saved.lf);
+  const next = gujarWeightTargetDay(animal, peso, fecha);
   const label = day => day === null ? 'Sin proyección' : gujarDateLabel(new Date(day * D).toISOString().slice(0, 10));
   let change = '';
   if (previous !== null && next !== null) {
@@ -696,9 +662,9 @@ function gujarWeightTargetComparison(animal, peso, gmd, fecha) {
     '<div class="grid"><div>Fecha anterior<br><strong>' + label(previous) + '</strong></div>' +
     '<div>Fecha recalculada<br><strong>' + label(next) + '</strong></div></div>' +
     (change ? '<p><strong>' + change + '</strong></p>' : '') +
-    '<small>Estimación a GMD constante. La nueva fecha usa la GMD de este pesaje.</small></div>';
+    '<small>Ambas fechas usan la GMD promedio por sexo y rango del último pesaje.</small></div>';
 }
-function previewWeightGMD(){let a=A.find(x=>String(x.id)===String($('wa').value)),f=$('wd').value,k=+$('wk').value;if(!a||!f||!Number.isFinite(k)||k<=0){$('wgmd').innerHTML='';return}let w=ws(a),prev=w.length?w.at(-1):null,base=prev?{fecha:prev.fecha,peso:+prev.peso_kg}:((a.fecha_ingreso&&a.peso_entrada)?{fecha:a.fecha_ingreso,peso:+a.peso_entrada}:null);if(!base){$('wgmd').innerHTML='<div class="status">Primer peso disponible: todavía no se puede calcular GMD.</div>';return}let raw=(new Date(f+'T12:00:00')-new Date(base.fecha+'T12:00:00'))/D;if(raw<=0){$('wgmd').innerHTML='<div class="status" style="background:#fff3cd">La fecha debe ser posterior al último peso ('+gujarDateLabel(base.fecha)+').</div>';return}let days=Math.round(raw),gain=(k-base.peso)/days,g=Math.round(gain*1000);let avg=sexAvg(a.sexo),al=[];if(avg>0&&gain<avg*.85)al.push({kind:'low',text:'⚠ GMD del nuevo pesaje por debajo del 85% del promedio de '+a.sexo.toLowerCase()+'s ('+Math.round(avg*1000)+' g/día)'});let remaining=gujarWeightSaleDays(a.sexo,k,gain,f);if(remaining!=null&&remaining>=0&&remaining<=60)al.push({kind:'sale',text:'🔔 A '+remaining+' días de la venta teórica según este pesaje'});$('wgmd').innerHTML='<div class="card"><span class="label">GMD de este pesaje</span><b style="display:block;font-size:26px">'+g.toLocaleString('es-CO')+' g/día</b><small>'+one(base.peso)+' → '+one(k)+' kg · '+days+' días</small></div>'+gujarAlertHTML(al);gujarPlayAlerts(a,al)}
+function previewWeightGMD(){let a=A.find(x=>String(x.id)===String($('wa').value)),f=$('wd').value,k=+$('wk').value;if(!a||!f||!Number.isFinite(k)||k<=0){$('wgmd').innerHTML='';return}let w=ws(a),prev=w.length?w.at(-1):null,base=prev?{fecha:prev.fecha,peso:+prev.peso_kg}:((a.fecha_ingreso&&a.peso_entrada)?{fecha:a.fecha_ingreso,peso:+a.peso_entrada}:null);if(!base){$('wgmd').innerHTML='<div class="status">Primer peso disponible: todavía no se puede calcular GMD.</div>';return}let raw=(new Date(f+'T12:00:00')-new Date(base.fecha+'T12:00:00'))/D;if(raw<=0){$('wgmd').innerHTML='<div class="status" style="background:#fff3cd">La fecha debe ser posterior al último peso ('+gujarDateLabel(base.fecha)+').</div>';return}let days=Math.round(raw),gain=(k-base.peso)/days,g=Math.round(gain*1000);let avg=sexAvg(a.sexo),al=[];if(avg>0&&gain<avg*.85)al.push({kind:'low',text:'⚠ GMD del nuevo pesaje por debajo del 85% del promedio de '+a.sexo.toLowerCase()+'s ('+Math.round(avg*1000)+' g/día)'});let remaining=gujarWeightSaleDays(a,k,f);if(remaining!=null&&remaining>=0&&remaining<=60)al.push({kind:'sale',text:'🔔 A '+remaining+' días de la venta teórica según este pesaje'});$('wgmd').innerHTML='<div class="card"><span class="label">GMD de este pesaje</span><b style="display:block;font-size:26px">'+g.toLocaleString('es-CO')+' g/día</b><small>'+one(base.peso)+' → '+one(k)+' kg · '+days+' días</small></div>'+gujarAlertHTML(al);gujarPlayAlerts(a,al)}
 async function saveWeight(){return TESTMODE?WeightTrial.save():WeightReal.save()}
 function openNew(){if(!canCreate())return alert('Su perfil es solo de consulta.');$('modal').classList.add('on')}function closeNew(){$('modal').classList.remove('on')}function newPurchase(){const u=currentGUJARUser();if(!u||!['Administrador','Mayordomo'].includes(u.rol))return alert('Su perfil no puede registrar ingresos de animales.');closeNew();purchase=null;pitems=[];$('phead').classList.remove('hide');$('pbody').classList.add('hide');$('pd').value=today();go('purchase')}
 async function startPurchase(){
@@ -850,7 +816,7 @@ function createWeightQueue(trial) {
       const row = {id:crypto.randomUUID(),owner:own,animal_id:a.id,finca:a.finca,fecha,peso_kg:peso,
         observaciones:$('wn').value.trim()||null,capturado_en:new Date().toISOString(),status:'pending',label:animalName(a)};
       await transaction('readwrite', s => s.add(row));
-      $('wm').innerHTML='<div class="card green"><b>✓ Pesaje '+(trial?'de prueba ':'')+'guardado en este celular</b><p>Pendiente de sincronizar.'+(trial?' No se modificaron los datos reales.':'')+'</p></div>';let alerts=gujarAnimalAlerts(a,{g:(peso-(ws(a).length?+ws(a).at(-1).peso_kg:+a.peso_entrada))/Math.max(1,Math.round((new Date(fecha+'T12:00:00')-new Date((ws(a).length?ws(a).at(-1).fecha:a.fecha_ingreso)+'T12:00:00'))/D)),days:(()=>{let base=ws(a).at(-1),days=Math.max(1,Math.round((new Date(fecha+'T12:00:00')-new Date((base?.fecha||a.fecha_ingreso)+'T12:00:00'))/D)),g=(peso-(base?+base.peso_kg:+a.peso_entrada))/days;return gujarWeightSaleDays(a.sexo,peso,g,fecha)})()});$('wm').innerHTML+=gujarAlertHTML(alerts);gujarPlayAlerts(a,alerts);
+      $('wm').innerHTML='<div class="card green"><b>✓ Pesaje '+(trial?'de prueba ':'')+'guardado en este celular</b><p>Pendiente de sincronizar.'+(trial?' No se modificaron los datos reales.':'')+'</p></div>';let alerts=gujarAnimalAlerts(a,{g:(peso-(ws(a).length?+ws(a).at(-1).peso_kg:+a.peso_entrada))/Math.max(1,Math.round((new Date(fecha+'T12:00:00')-new Date((ws(a).length?ws(a).at(-1).fecha:a.fecha_ingreso)+'T12:00:00'))/D)),days:gujarWeightSaleDays(a,peso,fecha)});$('wm').innerHTML+=gujarAlertHTML(alerts);gujarPlayAlerts(a,alerts);
       MatrixScale.savedWeight('wk'); $('wk').value=''; $('wn').value='';
       await draw(); void sync();
     } catch(e) { alert(e.name==='ConstraintError'?'Ya existe un pesaje de prueba para este animal y fecha.':e.message); }
@@ -1097,7 +1063,7 @@ previewWeightGMD = function () {
   const partial = partialGMD(animal, fecha, peso);
   const gmd = partial.g === null ? null : partial.g / 1000;
   preview.innerHTML = '<div class="card">' + gmdBoth(animal, fecha, peso) + '</div>' +
-    gujarWeightTargetComparison(animal, peso, gmd, fecha);
+    gujarWeightTargetComparison(animal, peso, fecha);
 };
 const previewSaleBeforeBoth=previewSaleGMD;previewSaleGMD=function(){previewSaleBeforeBoth();const a=A.find(x=>String(x.id)===String($('ea').value)),peso=Number($('saleWeight')?.value),fecha=sessionStorage.getItem('gujar_sale_fecha');if(etype==='Venta'&&a&&peso&&$('saleGMDPreview'))$('saleGMDPreview').innerHTML='<div class="status">'+gmdBoth(a,fecha,peso)+'</div>'};
 const movementMetricRowBeforeBoth=movementMetricRow;movementMetricRow=function(a,peso,fecha,metric,weightDate){return movementMetricRowBeforeBoth(a,peso,fecha,metric,weightDate).replace('<p><b>'+movementGMDText(metric)+'</b></p>','<div>'+gmdBoth(a,fecha,peso)+'</div>')};
@@ -1123,7 +1089,7 @@ const detailBeforeWeightTable=detail;detail=function(id,noHistory){detailBeforeW
 gmdHistoryChart=function(a,history){const points=[];if(movementDay(a.fecha_ingreso)!==null&&Number(a.peso_entrada)>0)points.push({fecha:a.fecha_ingreso,peso:Number(a.peso_entrada),tipo:'Ingreso'});for(const p of history){if(p.tipo!=='Venta'&&points.some(x=>x.fecha===p.fecha&&x.peso===p.peso))continue;points.push({fecha:p.fecha,peso:p.peso,tipo:p.tipo,metric:p.metric})}points.sort((x,y)=>x.fecha.localeCompare(y.fecha));if(!points.length)return '<section class="card" data-weight-evolution><h3>Evolución del peso</h3><p class="muted">Todavía no hay pesos registrados para graficar.</p></section>';const width=Math.max(680,points.length*140),height=350,left=65,right=40,top=65,bottom=65,first=movementDay(points[0].fecha),last=movementDay(points.at(-1).fecha),weights=points.map(p=>p.peso),low=Math.min(...weights),high=Math.max(...weights),span=Math.max(20,high-low),step=span<=100?25:span<=250?50:100,minY=Math.max(0,Math.floor((low-span*.15)/step)*step),maxY=Math.ceil((high+span*.15)/step)*step,x=f=>left+(movementDay(f)-first)/Math.max(1,last-first)*(width-left-right),y=k=>height-bottom-(k-minY)/Math.max(1,maxY-minY)*(height-top-bottom);let svg='<svg class="hvEvolutionSVG" viewBox="0 0 '+width+' '+height+'" role="img" aria-label="Evolución del peso del animal '+htmlEsc(animalName(a))+' en kilogramos según fechas reales"><rect width="'+width+'" height="'+height+'" fill="white"/>';for(let k=minY;k<=maxY;k+=step){svg+='<line x1="'+left+'" y1="'+y(k)+'" x2="'+(width-right)+'" y2="'+y(k)+'" stroke="#e1e8e3"/><text x="'+(left-10)+'" y="'+(y(k)+4)+'" text-anchor="end" font-size="12" fill="#52665a">'+k+'</text>'}svg+='<text x="'+left+'" y="20" font-size="12" fill="#52665a">Peso (kg)</text>';if(points.length>1)svg+='<polygon points="'+left+','+(height-bottom)+' '+points.map(p=>x(p.fecha)+','+y(p.peso)).join(' ')+' '+x(points.at(-1).fecha)+','+(height-bottom)+'" fill="#4279c4" opacity="0.06"/>';svg+='<polyline fill="none" stroke="#4279c4" stroke-width="3" points="'+points.map(p=>x(p.fecha)+','+y(p.peso)).join(' ')+'"/>';const intervals=[];points.forEach((p,i)=>{const px=x(p.fecha),py=y(p.peso),sale=p.tipo==='Venta',color=sale?'#bb5724':'#4279c4',partial=partialGMD(a,p.fecha,p.peso);svg+='<line x1="'+px+'" y1="'+py+'" x2="'+px+'" y2="'+(height-bottom)+'" stroke="#bdc9c1" stroke-dasharray="3 3"/><circle cx="'+px+'" cy="'+py+'" r="'+(sale?7:5)+'" fill="'+color+'"><title>'+htmlEsc(p.tipo)+' · '+hvDateLabel(p.fecha)+' · '+one(p.peso)+' kg'+(partial.g!==null?' · GMD parcial '+one(partial.g)+' g/día':'')+'</title></circle><text x="'+px+'" y="'+(py-15)+'" text-anchor="middle" font-size="14" font-weight="bold" fill="'+color+'">'+one(p.peso)+' kg</text>';const anchor=i===0?'start':i===points.length-1?'end':'middle';svg+='<text x="'+px+'" y="'+(height-bottom+23)+'" text-anchor="'+anchor+'" font-size="11" fill="#52665a">'+hvDateLabel(p.fecha)+'</text><text x="'+px+'" y="'+(height-bottom+41)+'" text-anchor="'+anchor+'" font-size="11" fill="'+color+'">'+htmlEsc(p.tipo)+'</text>';if(i>0){const prev=points[i-1],days=movementDay(p.fecha)-movementDay(prev.fecha),g=days>0?(p.peso-prev.peso)/days*1000:null,mid=(x(prev.fecha)+px)/2,my=(y(prev.peso)+py)/2;intervals.push({prev,p,days,g});if(px-x(prev.fecha)>140&&g!==null){svg+='<text x="'+mid+'" y="'+(my+28)+'" text-anchor="middle" font-size="12" font-weight="bold" fill="#155b3d">'+one(g)+' g/día</text><text x="'+mid+'" y="'+(my+45)+'" text-anchor="middle" font-size="11" fill="#52665a">'+days+' días</text>'}}});svg+='</svg>';const final=points.at(-1),acc=movementGMD(a,final.fecha,final.peso),intervalHTML=intervals.map(s=>'<div class="hvEvolutionInterval"><b>'+htmlEsc(s.prev.tipo)+' → '+htmlEsc(s.p.tipo)+'</b><span>'+hvDateLabel(s.prev.fecha)+' → '+hvDateLabel(s.p.fecha)+'</span><span>'+s.days+' días · GMD parcial: <b>'+(s.g===null?'no calculable en la misma fecha':one(s.g)+' g/día')+'</b></span></div>').join('');return '<section class="card" data-weight-evolution><h3 style="margin:0 0 10px">Evolución del peso</h3><p class="muted">Peso en kg según la fecha real de cada registro. La venta se destaca en naranja.</p><div class="hvEvolutionScroll" tabindex="0" role="region" aria-label="Gráfica de evolución del peso; desliza para ver todos los puntos">'+svg+'</div><p class="muted hvTableHint">Desliza la gráfica hacia los lados para ver todos los puntos.</p>'+intervalHTML+'<div class="status" style="margin-top:14px;margin-bottom:0"><b>GMD acumulada'+(final.tipo==='Venta'?' hasta la venta':'')+': '+(acc.g===null?'aún no calculable':one(acc.g)+' g/día')+'</b>'+(acc.g!==null?'<br><small>'+acc.days+' días · '+htmlEsc(acc.source)+' '+hvDateLabel(acc.fecha)+' → '+hvDateLabel(final.fecha)+'</small>':'')+'</div></section>'};
 
 
-function hvSaleForecastCard(a){if(a.estado==='Vendido'){const sale=animalWeightHistory(a).filter(p=>p.tipo==='Venta').at(-1);return '<section class="card hvSaleForecast"><span class="label">Fecha de venta</span><b style="display:block;font-size:24px;margin-top:8px">'+(sale?hvDateLabel(sale.fecha):'Sin fecha registrada')+'</b><p class="muted">Animal vendido'+(sale?' · '+one(sale.peso)+' kg':'')+'.</p></section>'}if(a.estado!=='Activo')return '';const p=pr(a),valid=movementDay(p.f)!==null,met=Number(p.p)>=p.m,usesReal=p.segments?.some(s=>s.real),usesTheory=p.segments?.some(s=>!s.real),source=usesReal?(usesTheory?'GMD real y teórico por rango de peso':'GMD real'):p.g>0?'GMD teórico':'Sin GMD suficiente';return '<section class="card hvSaleForecast" style="border-left:4px solid #27846b"><span class="label">Fecha probable de venta</span><b style="display:block;font-size:24px;margin-top:8px">'+(met?'Meta de peso alcanzada':valid?hvDateLabel(p.f):'Pendiente de datos suficientes')+'</b><p>Peso meta: <b>'+one(p.m)+' kg</b> · Último peso: <b>'+one(p.p)+' kg</b></p>'+(!met?'<p class="muted">'+source+(p.g>0?' · '+one(p.g*1000)+' g/día':'')+'<br>Referencia: '+hvDateLabel(p.lf||a.fecha_ingreso)+'. Fecha estimada; puede cambiar con nuevos pesajes.</p>':'<p class="muted">El último peso registrado ya alcanza la meta de venta.</p>')+'</section>'}
+function hvSaleForecastCard(a){if(a.estado==='Vendido'){const sale=animalWeightHistory(a).filter(p=>p.tipo==='Venta').at(-1);return '<section class="card hvSaleForecast"><span class="label">Fecha de venta</span><b style="display:block;font-size:24px;margin-top:8px">'+(sale?hvDateLabel(sale.fecha):'Sin fecha registrada')+'</b><p class="muted">Animal vendido'+(sale?' · '+one(sale.peso)+' kg':'')+'.</p></section>'}if(a.estado!=='Activo')return '';const p=pr(a),valid=movementDay(p.f)!==null,met=p.m!==null&&Number(p.p)>=p.m,source=p.source;return '<section class="card hvSaleForecast" style="border-left:4px solid #27846b"><span class="label">Fecha probable de venta</span><b style="display:block;font-size:24px;margin-top:8px">'+(met?'Meta de peso alcanzada':valid?hvDateLabel(p.f):'Pendiente de datos suficientes')+'</b><p>Peso meta: <b>'+(p.m?one(p.m)+' kg':'—')+'</b> · Último peso: <b>'+one(p.p)+' kg</b></p>'+(!met?'<p class="muted">'+source+(p.g>0?' · '+one(p.g*1000)+' g/día':'')+'<br>Referencia: '+hvDateLabel(p.lf||a.fecha_ingreso)+'. Fecha estimada; puede cambiar con nuevos pesajes.</p>':'<p class="muted">El último peso registrado ya alcanza la meta de venta.</p>')+'</section>'}
 const detailBeforeSaleForecast=detail;detail=function(id,noHistory){detailBeforeSaleForecast(id,noHistory);const a=A.find(x=>String(x.id)===String(id));if(!a)return;const header=$('dbody').querySelector(':scope > .card');header?.insertAdjacentHTML('afterend',hvSaleForecastCard(a))};
 
 
@@ -1141,7 +1107,7 @@ const forecastRanges=[[0,30],[31,60],[61,90],[91,120],[121,150],[151,180]];
 function forecastEntries(animals,today){
   return animals.map(a=>{
     const p=pr(a),days=forecastDaysFromToday(p,today);
-    return {a,p,days,immediate:p.p>=p.m||(days!==null&&days<0)};
+    return {a,p,days,immediate:(p.m!==null&&p.p>=p.m)||(days!==null&&days<0)};
   });
 }
 function forecastInRange(entry,lo,hi){
